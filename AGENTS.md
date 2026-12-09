@@ -7,7 +7,7 @@ YepPlayer: an Android media player app (`com.yepplayer.app`) for streams from th
 TODO for the owner: add a 2–3 line description and whether it targets phones, TV or both.
 
 ## Setup
-- Android app in Kotlin, Gradle (`app/`, `build.gradle.kts`). minSdk 26, targetSdk 35. `versionName` in `app/build.gradle.kts` (currently 0.6.6); `versionCode` comes from the GitHub run number.
+- Android app in Kotlin, Gradle (`app/`, `build.gradle.kts`). minSdk 26, targetSdk 35. `versionName` in `app/build.gradle.kts` (currently 0.7.0); `versionCode` comes from the GitHub run number.
 - **GitHub Actions** (`.github/workflows/android.yml`) builds the APK on every push to `main` and on pull requests. The release signing key comes from the GitHub secret `YEP_KEYSTORE_BASE64`.
 - `cloudflare-worker/`: optional small Worker `yepplayer-service` (`/health`, `/config`), public metadata only.
 
