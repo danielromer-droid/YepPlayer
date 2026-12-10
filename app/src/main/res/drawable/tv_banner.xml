@@ -1,0 +1,144 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+
+    <!-- Deep navy background gradient -->
+    <path android:pathData="M0,0h320v180h-320z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="0"
+                android:startY="0"
+                android:endX="320"
+                android:endY="180"
+                android:type="linear">
+                <item android:offset="0" android:color="#FF0B1622" />
+                <item android:offset="0.55" android:color="#FF132638" />
+                <item android:offset="1" android:color="#FF0E1D2B" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Warm sofa-orange ambient glow (bottom-left) -->
+    <path android:pathData="M0,30h200v150h-200z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="74"
+                android:centerY="118"
+                android:gradientRadius="120"
+                android:type="radial">
+                <item android:offset="0" android:color="#55F28C3C" />
+                <item android:offset="1" android:color="#00F28C3C" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Cool teal ambient glow (top-right) -->
+    <path android:pathData="M140,0h180v150h-180z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="268"
+                android:centerY="36"
+                android:gradientRadius="115"
+                android:type="radial">
+                <item android:offset="0" android:color="#403FC1C9" />
+                <item android:offset="1" android:color="#003FC1C9" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Rounded sofa-orange emblem card -->
+    <path android:pathData="M48,50 L102,50 Q116,50 116,64 L116,116 Q116,130 102,130 L48,130 Q34,130 34,116 L34,64 Q34,50 48,50 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="34"
+                android:startY="50"
+                android:endX="116"
+                android:endY="130"
+                android:type="linear">
+                <item android:offset="0" android:color="#FFFFAC63" />
+                <item android:offset="0.55" android:color="#FFF28C3C" />
+                <item android:offset="1" android:color="#FFC8651E" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Crisp play triangle inside emblem -->
+    <path
+        android:fillColor="#FF1A1208"
+        android:pathData="M65,71 L95,90 L65,109 Z" />
+
+    <!-- Bold geometric wordmark: "Yep" (orange) -->
+    <!-- Y -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFF28C3C"
+        android:strokeWidth="5.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M136,68 L145,84 L154,68 M145,84 L145,100" />
+    <!-- e -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFF28C3C"
+        android:strokeWidth="4.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M161,89 L177,89 C177,82 173,79 169,79 C164,79 161,83 161,89 C161,95 164,99 170,99 C173,99 175,98 177,96" />
+    <!-- p -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFF28C3C"
+        android:strokeWidth="4.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M186,79 L186,109 M186,84 C188,80 191,79 195,79 C200,79 203,83 203,89 C203,95 200,99 195,99 C191,99 188,97 186,94" />
+
+    <!-- "Play" crisp white accent pill + LIVE dot bar -->
+    <path
+        android:fillColor="#FFF2F5FA"
+        android:pathData="M214,67 L220,67 L220,100 L214,100 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFF2F5FA"
+        android:strokeWidth="4.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M217,69 L226,69 C232,69 235,73 235,78 C235,83 232,87 226,87 L217,87" />
+    <!-- l -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFF2F5FA"
+        android:strokeWidth="4.4"
+        android:strokeLineCap="round"
+        android:pathData="M244,68 L244,99" />
+    <!-- a -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFF2F5FA"
+        android:strokeWidth="4.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M266,80 L266,99 M266,85 C264,81 261,79 257,79 C253,79 250,83 250,89 C250,95 253,99 257,99 C261,99 264,97 266,94" />
+    <!-- y -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFF2F5FA"
+        android:strokeWidth="4.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M275,80 L282,98 L289,80 M282,98 L279,107" />
+
+    <!-- Subtle teal accent underline + live indicator pill -->
+    <path
+        android:fillColor="#FF3FC1C9"
+        android:pathData="M136,118 L206,118 Q208,118 208,120 L208,121 Q208,123 206,123 L136,123 Q134,123 134,121 L134,120 Q134,118 136,118 Z" />
+    <path
+        android:fillColor="#FFE5484D"
+        android:pathData="M219,117.5 A3,3 0 1,0 219,123.5 A3,3 0 1,0 219,117.5 Z" />
+    <path
+        android:fillColor="#FF24404F"
+        android:pathData="M229,118 L286,118 Q288,118 288,120 L288,121 Q288,123 286,123 L229,123 Q227,123 227,121 L227,120 Q227,118 229,118 Z" />
+</vector>

@@ -143,6 +143,9 @@ class PlayerActivity : Activity() {
     private val groupsOpen get() = panelGroupPane?.visibility == View.VISIBLE
     private val drawerOpen get() = drawer?.visibility == View.VISIBLE
     private val upDownZaps get() = prefs.getString("tv_updown_mode", "zap") != "list"
+    private val isTv get() = (getSystemService(UI_MODE_SERVICE) as? android.app.UiModeManager)?.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION
+    private val safeH get() = if (isTv) dp(24) else 0
+    private val safeV get() = if (isTv) dp(14) else 0
 
     private fun dp(v: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
@@ -335,7 +338,7 @@ class PlayerActivity : Activity() {
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(18), dp(14), dp(18), dp(14))
+            setPadding(dp(18) + safeH, dp(14) + safeV, dp(18) + safeH, dp(14))
             background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(Color.argb(215, 0, 0, 0), Color.TRANSPARENT))
         }
         topBar.addView(roundIcon(R.drawable.ic_back, "Back") { finishCleanly() })
@@ -441,7 +444,7 @@ class PlayerActivity : Activity() {
         refreshHintLine()
         infoCard.addView(infoHint, LinearLayout.LayoutParams(-1, -2))
 
-        root.addView(infoCard, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(28), 0, dp(28), dp(26)) })
+        root.addView(infoCard, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(28) + safeH, 0, dp(28) + safeH, dp(26) + safeV) })
     }
 
     private fun refreshHintLine() {

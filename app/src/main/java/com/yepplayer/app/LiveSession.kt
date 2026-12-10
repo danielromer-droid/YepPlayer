@@ -41,6 +41,7 @@ object LiveSession {
     }
     val failedLogos = HashSet<String>()
     val nowCache = HashMap<String, EpgEntry?>()
+    val epgCache = HashMap<String, List<EpgEntry>>()
 
     var player: ExoPlayer? = null
         private set
@@ -272,6 +273,7 @@ object LiveSession {
     /** Clears memory caches on profile switch or manual refresh. */
     fun clearCaches() {
         nowCache.clear()
+        epgCache.clear()
         logoCache.evictAll()
         synchronized(failedLogos) { failedLogos.clear() }
         groups = emptyList()
