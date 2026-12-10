@@ -50,14 +50,11 @@ import androidx.media3.common.MediaItem as ExoItem
 @OptIn(UnstableApi::class)
 class MainActivity : Activity() {
     private val pool = Executors.newSingleThreadExecutor()
-    private val logoPool = Executors.newFixedThreadPool(4)
     private val epgPool = Executors.newFixedThreadPool(2)
     private val main = Handler(Looper.getMainLooper())
-    private val logoCache = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap) = value.byteCount
-    }
-    private val failedLogos = HashSet<String>()
-    private val nowCache = HashMap<String, EpgEntry?>()
+    private val logoCache get() = LiveSession.logoCache
+    private val failedLogos get() = LiveSession.failedLogos
+    private val nowCache get() = LiveSession.nowCache
     private val nowLoading = HashSet<String>()
     private val detailsCache = HashMap<String, Details?>()
     private var profile: Profile? = null
@@ -65,10 +62,11 @@ class MainActivity : Activity() {
     private var back: (() -> Unit)? = null
     private var refreshList: (() -> Unit)? = null
     private var resumePreview: (() -> Unit)? = null
+    private var detachPreview: (() -> Unit)? = null
+    private var onMuteKey: (() -> Unit)? = null
     private var clockTick: Runnable? = null
     private var heroTick: Runnable? = null
     private var liveGroupName: String? = null // shown on the player's channel list
-    private var preview: ExoPlayer? = null
     private val prefs by lazy { getSharedPreferences("yepplayer", MODE_PRIVATE) }
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
     private val dayFmt = SimpleDateFormat("EEE d MMM", Locale.getDefault())
@@ -79,6 +77,17 @@ class MainActivity : Activity() {
     private val widthDp get() = resources.configuration.screenWidthDp
     private val medium get() = widthDp >= 600
     private val wide get() = widthDp >= 900
+    private val isTv get() = (getSystemService(UI_MODE_SERVICE) as? android.app.UiModeManager)?.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION
+    private val previewMode get() = prefs.getString("preview_mode", "auto") ?: "auto"
+    private var previewMuted: Boolean
+        get() = prefs.getBoolean("preview_muted", false)
+        set(value) { prefs.edit().putBoolean("preview_muted", value).apply() }
+
+    // Themed right-side TV drawer overlay (mounted on top of shell() without disturbing active video)
+    private var screenHost: FrameLayout? = null
+    private var drawerOverlay: FrameLayout? = null
+    private var drawerBack: (() -> Unit)? = null
+    private var drawerPrevFocus: View? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,7 +98,28 @@ class MainActivity : Activity() {
         profile = Source.readProfile(prefs)
         // Re-save once so an old plain-text password gets encrypted.
         profile?.let { if (prefs.getString("profile", "")?.contains("\"password\"") == true) Source.saveProfile(prefs, it) }
-        if (intent?.getStringExtra("open") == "recordings") recordings() else home()
+        val openRec = intent?.getStringExtra("open") == "recordings"
+        val lastLive = prefs.getString("last_live_url", null)
+        when {
+            openRec -> recordings()
+            profile != null && !lastLive.isNullOrBlank() && prefs.getBoolean("start_on_last_live", false) -> bootLastLive(lastLive)
+            else -> home()
+        }
+    }
+
+    /** Boots straight into the last watched live channel (TV real-television mode); Back lands on Home. */
+    private fun bootLastLive(lastUrl: String) {
+        home()
+        val p = profile ?: return
+        pool.execute {
+            val list = cache["live"] ?: try { Source.load(p, "live").also { l -> runOnUiThread { cache["live"] = l } } } catch (_: Exception) { null }
+            val ch = list?.firstOrNull { it.url == lastUrl }
+            runOnUiThread {
+                if (ch != null && !isFinishing && !(prefs.getString("pin", null) != null && isRestricted(ch))) {
+                    playLive(ch, list)
+                }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -100,14 +130,27 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+        val db = drawerBack
+        if (drawerOverlay != null) {
+            if (db != null) db() else closeDrawer()
+            return
+        }
         val b = back
         if (b != null) b() else super.onBackPressed()
     }
 
-    override fun onStop() { stopPreview(); super.onStop() }
+    override fun onStop() {
+        detachPreview?.invoke()
+        LiveSession.releaseIfNotHandedOff()
+        super.onStop()
+    }
 
-    /** Back from full screen: the channel carries on in the small preview window (wide screens). */
-    override fun onRestart() { super.onRestart(); resumePreview?.invoke() }
+    /** Back from full screen: reclaim the still-playing ExoPlayer with zero re-buffer. */
+    override fun onRestart() {
+        super.onRestart()
+        val resume = resumePreview
+        if (resume != null) resume() else LiveSession.releaseIfUnclaimed()
+    }
 
     // ---------------------------------------------------------------- building blocks
 
@@ -115,10 +158,10 @@ class MainActivity : Activity() {
         setColor(color); cornerRadius = dp(radiusDp).toFloat(); if (stroke != null) setStroke(dp(strokeDp).coerceAtLeast(1), stroke)
     }
 
-    /** Background that shows a blue focus ring for TV remotes and a lighter fill when pressed. */
+    /** Background that shows a crisp high-contrast TV focus ring and a lighter fill when pressed. */
     private fun focusable(color: Int, radiusDp: Int, stroke: Int? = C.border, selected: Int? = null): Drawable = StateListDrawable().apply {
-        addState(intArrayOf(android.R.attr.state_focused), shape(if (selected != null) selected else C.panel2, radiusDp, C.accent, 2))
-        addState(intArrayOf(android.R.attr.state_pressed), shape(C.panel2, radiusDp, stroke))
+        addState(intArrayOf(android.R.attr.state_focused), shape(if (selected != null) selected else C.panel2, radiusDp, Color.WHITE, 3))
+        addState(intArrayOf(android.R.attr.state_pressed), shape(C.accentTint, radiusDp, Color.WHITE, 2))
         if (selected != null) addState(intArrayOf(android.R.attr.state_selected), shape(selected, radiusDp, null))
         addState(intArrayOf(), shape(color, radiusDp, stroke))
     }
@@ -126,7 +169,7 @@ class MainActivity : Activity() {
     /** List/grid selector for TV remotes: a bright frame drawn on top of the focused row, so it is always visible. */
     private fun tvSelector(radiusDp: Int): Drawable = StateListDrawable().apply {
         addState(intArrayOf(android.R.attr.state_pressed), shape(C.accentTint, radiusDp, Color.WHITE, 3))
-        addState(intArrayOf(android.R.attr.state_focused), shape(Color.TRANSPARENT, radiusDp, Color.WHITE, 3))
+        addState(intArrayOf(android.R.attr.state_focused), shape(Color.argb(46, Color.red(C.accent), Color.green(C.accent), Color.blue(C.accent)), radiusDp, Color.WHITE, 3))
         addState(intArrayOf(), shape(Color.TRANSPARENT, radiusDp))
     }
 
@@ -142,7 +185,17 @@ class MainActivity : Activity() {
         layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
     }
 
-    private fun clickable(v: View, onClick: () -> Unit) = v.apply { isClickable = true; isFocusable = true; setOnClickListener { onClick() } }
+    private fun clickable(v: View, onClick: () -> Unit) = v.apply {
+        isClickable = true; isFocusable = true
+        setOnClickListener { onClick() }
+        if (medium && onFocusChangeListener == null) {
+            setOnFocusChangeListener { view, has ->
+                val s = if (has) 1.03f else 1f
+                view.animate().scaleX(s).scaleY(s).setDuration(110).start()
+                view.elevation = if (has) dp(6).toFloat() else 0f
+            }
+        }
+    }
 
     private fun iconButton(res: Int, desc: String, sizeDp: Int = 44, bg: Int = C.panel, onClick: () -> Unit): FrameLayout = FrameLayout(this).apply {
         contentDescription = desc
@@ -155,7 +208,7 @@ class MainActivity : Activity() {
     private fun pill(label: String, primary: Boolean = false, iconRes: Int? = null, onClick: () -> Unit): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
         setPadding(dp(18), 0, dp(18), 0)
-        background = if (primary) focusable(C.accent, 22, null, null).also { } else focusable(C.panel, 22, C.border)
+        background = if (primary) focusable(C.accent, 22, null, C.accent) else focusable(C.panel, 22, C.border)
         if (iconRes != null) addView(icon(iconRes, if (primary) C.onAccent else C.text, 16).apply { (layoutParams as LinearLayout.LayoutParams).rightMargin = dp(8) })
         addView(text(label, 14f, if (primary) C.onAccent else C.text, if (primary) 700 else 600))
         layoutParams = LinearLayout.LayoutParams(-2, dp(44))
@@ -325,8 +378,12 @@ class MainActivity : Activity() {
         return box to input
     }
 
-    /** Side rail + content area. Returns the content container. */
+    /** Side rail (expands with labels on TV focus) + content area + themed drawer host. Returns content container. */
     private fun shell(active: String): LinearLayout {
+        LiveSession.previewWaiting = false
+        detachPreview?.invoke(); detachPreview = null
+        onMuteKey = null
+        closeDrawer(restoreFocus = false)
         stopPreview()
         window.statusBarColor = C.rail; window.navigationBarColor = C.rail
         refreshList = null
@@ -334,42 +391,208 @@ class MainActivity : Activity() {
         clockTick?.let { main.removeCallbacks(it) }; clockTick = null
         heroTick?.let { main.removeCallbacks(it) }; heroTick = null
         liveGroupName = null
-        val root = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setBackgroundColor(C.rail); fitsSystemWindows = true } // keep clear of status/navigation bars (Android 15 edge-to-edge)
+
+        val safeH = if (isTv) dp(20) else 0
+        val safeV = if (isTv) dp(12) else 0
+        val collapsedW = dp(if (medium) 74 else 62)
+        val expandedW = dp(214)
+
+        val host = FrameLayout(this).apply {
+            setBackgroundColor(C.rail)
+            fitsSystemWindows = true
+            setPadding(safeH, safeV, safeH, safeV)
+        }
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(C.bg) }
+        host.addView(content, FrameLayout.LayoutParams(-1, -1).apply { leftMargin = collapsedW })
+
         val rail = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-            setBackgroundColor(C.rail); setPadding(0, dp(18), 0, dp(14))
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(C.rail)
+            setPadding(dp(10), dp(16), dp(10), dp(12))
+            elevation = dp(8).toFloat()
+        }
+
+        val railLabels = mutableListOf<TextView>()
+        val railButtons = mutableListOf<View>()
+        var railExpanded = false
+        val collapseCheck = Runnable {
+            if (railButtons.none { it.hasFocus() } && railExpanded) {
+                railExpanded = false
+                railLabels.forEach { it.visibility = View.GONE }
+                rail.layoutParams = (rail.layoutParams as FrameLayout.LayoutParams).apply { width = collapsedW }
+                rail.background = null
+                rail.setBackgroundColor(C.rail)
+            }
+        }
+        fun setRailExpanded(on: Boolean) {
+            if (!medium) return
+            main.removeCallbacks(collapseCheck)
+            if (on) {
+                if (!railExpanded) {
+                    railExpanded = true
+                    railLabels.forEach { it.visibility = View.VISIBLE }
+                    rail.layoutParams = (rail.layoutParams as FrameLayout.LayoutParams).apply { width = expandedW }
+                    rail.background = GradientDrawable().apply {
+                        setColor(Color.argb(248, Color.red(C.rail), Color.green(C.rail), Color.blue(C.rail)))
+                        setStroke(dp(1), C.border)
+                    }
+                }
+            } else {
+                main.postDelayed(collapseCheck, 45L)
+            }
+        }
+
+        // Top brand row (logo + expandable YepPlayer wordmark)
+        val brandRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = focusable(Color.TRANSPARENT, 14, null)
         }
         val mark = ImageView(this).apply { setImageResource(R.drawable.yep_logo); contentDescription = "YepPlayer"; scaleType = ImageView.ScaleType.FIT_CENTER }
-        clickable(mark) { home() }
-        rail.addView(mark, lp(dp(if (medium) 56 else 48), dp(if (medium) 56 else 48), b = 14))
-        val railItems = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+        brandRow.addView(mark, lp(dp(if (medium) 44 else 40), dp(if (medium) 44 else 40)))
+        val brandLabel = text(SpannableStringBuilder("YepPlayer").apply {
+            setSpan(ForegroundColorSpan(C.accent), 0, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }, 18f, Color.WHITE, 800).apply { setPadding(dp(10), 0, 0, 0); visibility = View.GONE }
+        brandRow.addView(brandLabel)
+        railLabels.add(brandLabel)
+        brandRow.isClickable = true; brandRow.isFocusable = true
+        brandRow.setOnClickListener { home() }
+        brandRow.setOnFocusChangeListener { _, has -> setRailExpanded(has) }
+        railButtons.add(brandRow)
+        rail.addView(brandRow, lp(-1, -2, b = 12))
+
+        val railItems = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         var target = railItems
-        fun item(res: Int, key: String, desc: String, go: () -> Unit) {
+        fun item(res: Int, key: String, desc: String, go: () -> Unit): View {
             val on = key == active
-            val f = FrameLayout(this).apply {
+            val f = LinearLayout(this).apply {
+                id = View.generateViewId()
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 contentDescription = desc
+                setPadding(dp(14), 0, dp(12), 0)
                 background = focusable(if (on) C.panel2 else Color.TRANSPARENT, 14, null)
-                addView(icon(res, if (on) Color.WHITE else C.muted, 22), FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+                addView(icon(res, if (on) Color.WHITE else C.muted, 22))
+                val lbl = text(desc, 14f, if (on) Color.WHITE else C.text2, if (on) 700 else 600).apply {
+                    setPadding(dp(14), 0, 0, 0); visibility = View.GONE
+                }
+                railLabels.add(lbl)
+                addView(lbl, lp(0, -2, 1f))
             }
-            clickable(f, go)
-            target.addView(f, lp(dp(52), dp(48), b = 8))
+            f.isClickable = true; f.isFocusable = true
+            f.setOnClickListener { go() }
+            f.setOnFocusChangeListener { view, has ->
+                setRailExpanded(has)
+                if (medium) {
+                    val s = if (has) 1.03f else 1f
+                    view.animate().scaleX(s).scaleY(s).setDuration(100).start()
+                }
+            }
+            railButtons.add(f)
+            target.addView(f, lp(-1, dp(46), b = 6))
+            return f
         }
         item(R.drawable.ic_home, "home", "Home") { home() }
         item(R.drawable.ic_live, "live", "Live TV") { load("live") }
         item(R.drawable.ic_movie, "vod", "Movies") { load("vod") }
         item(R.drawable.ic_series, "series", "Series") { load("series") }
-        item(R.drawable.ic_guide, "guide", "TV guide") { load("live", guide = true) }
+        item(R.drawable.ic_guide, "guide", "TV Guide") { load("live", guide = true) }
         item(R.drawable.ic_star, "favs", "Favourites") { browse("favs", favourites(), "Favourites") }
         item(R.drawable.ic_sport, "sports", "Sports") { sports() }
-        item(R.drawable.ic_record, "recordings", "Recordings") { recordings() }
-        rail.addView(ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(railItems) }, lp(-2, 0, 1f))
+        val lastScrollItem = item(R.drawable.ic_record, "recordings", "Recordings") { recordings() }
+        rail.addView(ScrollView(this).apply { isVerticalScrollBarEnabled = false; isFocusable = false; addView(railItems) }, lp(-1, 0, 1f))
         target = rail
-        item(R.drawable.ic_settings, "settings", "Settings") { settings() }
-        root.addView(rail, LinearLayout.LayoutParams(dp(if (medium) 76 else 64), -1))
-        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(C.bg) }
-        root.addView(content, lp(0, -1, 1f))
-        setContentView(root)
+        val settingsItem = item(R.drawable.ic_settings, "settings", "Settings") { settings() }
+        lastScrollItem.nextFocusDownId = settingsItem.id
+        settingsItem.nextFocusUpId = lastScrollItem.id
+
+        host.addView(rail, FrameLayout.LayoutParams(collapsedW, -1, Gravity.START))
+        screenHost = host
+        setContentView(host)
         return content
+    }
+
+    // ---------------------------------------------------------------- themed TV side drawer
+
+    private data class DrawerRow(
+        val title: String,
+        val value: String = "",
+        val selected: Boolean = false,
+        val onClick: () -> Unit
+    )
+
+    private fun closeDrawer(restoreFocus: Boolean = true) {
+        val ov = drawerOverlay ?: return
+        screenHost?.removeView(ov)
+        drawerOverlay = null
+        drawerBack = null
+        val prev = drawerPrevFocus
+        drawerPrevFocus = null
+        if (restoreFocus && prev != null && prev.isAttachedToWindow) prev.post { prev.requestFocus() }
+    }
+
+    /** Slides a dark, D-pad-first right-hand drawer over the current screen without stopping live video. */
+    private fun showDrawer(
+        titleText: String,
+        subtitleText: String = "▲▼ Navigate · OK Select · ◀ Close",
+        badgeText: String = "",
+        rows: List<DrawerRow>,
+        focusIndex: Int = 0,
+        onBackInDrawer: (() -> Unit)? = null
+    ) {
+        val host = screenHost ?: return
+        if (drawerOverlay == null) drawerPrevFocus = currentFocus
+        drawerOverlay?.let { host.removeView(it) }
+
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(150, 4, 8, 14))
+            isClickable = true
+            elevation = dp(20).toFloat()
+            setOnClickListener { closeDrawer() }
+        }
+        val panelW = dp(if (wide) 400 else if (medium) 340 else 300)
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(24), dp(22), dp(20))
+            background = shape(Color.argb(248, Color.red(C.rail), Color.green(C.rail), Color.blue(C.rail)), 0, C.border)
+            isClickable = true
+        }
+        val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        head.addView(text(titleText, 21f, Color.WHITE, 800), lp(0, -2, 1f))
+        if (badgeText.isNotBlank()) head.addView(badge(badgeText, C.panel2, C.accent))
+        panel.addView(head)
+        panel.addView(text(subtitleText, 12f, C.muted, 500).apply { setPadding(0, dp(5), 0, dp(14)) })
+
+        val listCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val rowViews = mutableListOf<View>()
+        rows.forEach { item ->
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = focusable(if (item.selected) C.panel2 else C.panel, 12, if (item.selected) C.accent else C.border)
+            }
+            val labelText = if (item.selected) "✓  ${item.title}" else item.title
+            r.addView(text(labelText, 15f, if (item.selected) C.highlight else C.text, 700), lp(0, -2, 1f))
+            if (item.value.isNotBlank()) {
+                r.addView(text(item.value, 13f, C.muted, 600).apply { setPadding(dp(10), 0, 0, 0) })
+            }
+            clickable(r) { item.onClick() }
+            r.setOnKeyListener { _, code, ev ->
+                if (ev.action == KeyEvent.ACTION_DOWN && code == KeyEvent.KEYCODE_DPAD_LEFT) {
+                    if (onBackInDrawer != null) onBackInDrawer() else closeDrawer()
+                    true
+                } else false
+            }
+            rowViews.add(r)
+            listCol.addView(r, lp(-1, -2, b = 8))
+        }
+        panel.addView(ScrollView(this).apply { isVerticalScrollBarEnabled = false; isFocusable = false; addView(listCol) }, lp(-1, 0, 1f))
+        overlay.addView(panel, FrameLayout.LayoutParams(panelW, -1, Gravity.END))
+        host.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        drawerOverlay = overlay
+        drawerBack = onBackInDrawer ?: { closeDrawer() }
+        rowViews.getOrNull(focusIndex.coerceIn(0, (rowViews.size - 1).coerceAtLeast(0)))?.let { target ->
+            target.post { target.requestFocus() }
+        }
     }
 
     // ---------------------------------------------------------------- home
@@ -606,22 +829,39 @@ class MainActivity : Activity() {
         // ---- showing a slide
         val welcome = Slide("YEPPLAYER", C.accent, "Welcome back", "Live TV, films and series", "Your suggestions are loading", "",
             "Watch a few channels, films or series and this page fills itself with suggestions.", "Live TV", "", null, emptyList(), false)
-        fun stopVideo() { stopPreview(); pv.player = null; pv.visibility = View.INVISIBLE }
+        var startListener: Player.Listener? = null
+        fun detachStartVideo() {
+            startListener?.let { LiveSession.player?.removeListener(it) }
+            startListener = null
+            pv.player = null
+        }
+        fun stopVideo() { detachStartVideo(); stopPreview(); pv.visibility = View.INVISIBLE }
         fun startVideo(item: MediaItem) {
-            stopVideo()
-            if (prefs.getString("pin", null) != null && isRestricted(item)) return
-            var triedTs = false
-            val http = DefaultHttpDataSource.Factory().setUserAgent(Source.USER_AGENT).setAllowCrossProtocolRedirects(true)
-            val pl = ExoPlayer.Builder(this).setMediaSourceFactory(DefaultMediaSourceFactory(Source.guarded(DefaultDataSource.Factory(this, http)))).build()
-            pl.addListener(object : Player.Listener {
+            if (previewMode == "off") { stopVideo(); return }
+            if (prefs.getString("pin", null) != null && isRestricted(item)) { stopVideo(); return }
+            detachStartVideo()
+            val listener = object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
-                    if (!triedTs && item.url.endsWith(".m3u8")) { triedTs = true; pl.setMediaItem(ExoItem.fromUri(item.url.removeSuffix(".m3u8") + ".ts")); pl.prepare(); pl.playWhenReady = true }
-                    else pv.visibility = View.INVISIBLE
+                    if (!LiveSession.triedFallback && item.url.endsWith(".m3u8")) {
+                        LiveSession.tune(this@MainActivity, item.url.removeSuffix(".m3u8") + ".ts", fallback = true, muted = previewMuted)
+                    } else pv.visibility = View.INVISIBLE
                 }
                 override fun onRenderedFirstFrame() { pv.visibility = View.VISIBLE }
-            })
-            preview = pl; pv.player = pl
-            pl.setMediaItem(ExoItem.fromUri(item.url)); pl.prepare(); pl.playWhenReady = true
+            }
+            startListener = listener
+            val pl = if (LiveSession.isSameStream(item.url)) {
+                LiveSession.claimPlayer(this).also {
+                    it.volume = if (previewMuted) 0f else 1f
+                    if (it.playbackState == Player.STATE_READY) pv.visibility = View.VISIBLE
+                }
+            } else {
+                pv.visibility = View.INVISIBLE
+                LiveSession.tune(this, item.url, fallback = false, muted = previewMuted)
+            }
+            pl.addListener(listener)
+            pv.player = pl
+            detachPreview = { detachStartVideo() }
+            LiveSession.previewWaiting = true
         }
         fun paintDots() {
             dots.removeAllViews()
@@ -813,27 +1053,43 @@ class MainActivity : Activity() {
             val item = playing
             if (item != null) withPin(item) { playLive(item, channels) } else load("live")
         }
-        fun idle() { pv.visibility = View.INVISIBLE; live.visibility = View.GONE; playing = null }
+        var tileListener: Player.Listener? = null
+        fun detachTile() {
+            tileListener?.let { LiveSession.player?.removeListener(it) }
+            tileListener = null
+            pv.player = null
+        }
+        fun idle() { detachTile(); pv.visibility = View.INVISIBLE; live.visibility = View.GONE; playing = null }
         fun start(list: List<MediaItem>) {
             channels = list
             val item = homeChannel(list) ?: run { idle(); return }
+            if (previewMode == "off") { playing = item; sub.text = item.name; return }
             if (prefs.getString("pin", null) != null && isRestricted(item)) { idle(); return }
-            stopPreview()
-            var triedTs = false
-            val http = DefaultHttpDataSource.Factory().setUserAgent(Source.USER_AGENT).setAllowCrossProtocolRedirects(true)
-            val pl = ExoPlayer.Builder(this).setMediaSourceFactory(DefaultMediaSourceFactory(Source.guarded(DefaultDataSource.Factory(this, http)))).build()
-            pl.addListener(object : Player.Listener {
+            detachTile()
+            val listener = object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
-                    if (!triedTs && item.url.endsWith(".m3u8")) { triedTs = true; pl.setMediaItem(ExoItem.fromUri(item.url.removeSuffix(".m3u8") + ".ts")); pl.prepare(); pl.playWhenReady = true }
-                    else idle()
+                    if (!LiveSession.triedFallback && item.url.endsWith(".m3u8")) {
+                        LiveSession.tune(this@MainActivity, item.url.removeSuffix(".m3u8") + ".ts", fallback = true, muted = previewMuted)
+                    } else idle()
                 }
                 override fun onRenderedFirstFrame() { pv.visibility = View.VISIBLE; live.visibility = View.VISIBLE }
-            })
-            preview = pl
+            }
+            tileListener = listener
+            val pl = if (LiveSession.isSameStream(item.url)) {
+                LiveSession.claimPlayer(this).also {
+                    it.volume = if (previewMuted) 0f else 1f
+                    if (it.playbackState == Player.STATE_READY) { pv.visibility = View.VISIBLE; live.visibility = View.VISIBLE }
+                }
+            } else {
+                pv.visibility = View.INVISIBLE; live.visibility = View.GONE
+                LiveSession.tune(this, item.url, fallback = false, muted = previewMuted)
+            }
+            pl.addListener(listener)
             pv.player = pl
             playing = item
             sub.text = item.name + (nowCache[item.id]?.let { " · ${it.title}" } ?: "")
-            pl.setMediaItem(ExoItem.fromUri(item.url)); pl.prepare(); pl.playWhenReady = true
+            detachPreview = { detachTile() }
+            LiveSession.previewWaiting = true
         }
         fun begin() {
             val p = profile ?: return
@@ -844,7 +1100,7 @@ class MainActivity : Activity() {
             }
         }
         tile.post { begin() }
-        resumePreview = { if (tile.isAttachedToWindow) { idle(); begin() } }
+        resumePreview = { if (tile.isAttachedToWindow) begin() }
         return tile
     }
 
@@ -1014,7 +1270,7 @@ class MainActivity : Activity() {
     private fun saveProfile(p: Profile) {
         Source.saveProfile(prefs, p)
         profile = p
-        cache.clear(); nowCache.clear(); detailsCache.clear()
+        cache.clear(); detailsCache.clear(); LiveSession.clearCaches()
     }
 
     // ---------------------------------------------------------------- loading
@@ -1026,7 +1282,10 @@ class MainActivity : Activity() {
         if (p.type == "m3u" && type != "live") { toast("Movies and series need an Xtream account"); return }
         val title = when { guide -> "TV Guide"; catchupOnly -> "Catch-up"; else -> kindTitle(type) }
         val active = when { guide -> "guide"; catchupOnly -> "live"; else -> type }
-        fun show(list: List<MediaItem>) = browse(type, if (catchupOnly) list.filter { it.catchup } else list, title, guide = guide, active = active)
+        fun show(list: List<MediaItem>) {
+            if (guide && wide && p.type == "xtream" && !catchupOnly) tvGuide(list)
+            else browse(type, if (catchupOnly) list.filter { it.catchup } else list, title, guide = guide, active = active)
+        }
         val cached = cache[type]
         if (cached != null && !refresh) { show(cached); return }
         val content = shell(active)
@@ -1049,6 +1308,402 @@ class MainActivity : Activity() {
             }
         }
     }
+
+    // ---------------------------------------------------------------- classic horizontal TV Guide grid
+
+    private fun tvGuide(data: List<MediaItem>) {
+        val p = profile ?: run { configure(); return }
+        val content = shell("guide")
+        back = { home() }
+
+        val hidden = hiddenGroups("live")
+        val base = data.filter { it.category !in hidden }
+        val cats = base.groupBy { it.category }
+        val groups = listOf(Group("All channels", base.size)) +
+            listOf("Favourites", "Recently watched").map { s ->
+                Group(s, (if (s == "Favourites") favourites() else recent()).count { it.kind == "live" })
+            } +
+            orderedGroups("live", cats.keys).map { Group(it, cats[it]!!.size) }
+
+        val hasFavs = favourites().any { it.kind == "live" && it.category !in hidden }
+        var groupIndex = if (hasFavs) groups.indexOfFirst { it.name == "Favourites" }.coerceAtLeast(0) else 0
+        var visible: List<MediaItem> = emptyList()
+        var windowOffsetMin = 0L // 0 = starting at current half-hour; shifts by ±90 min
+        val windowDurationSec = 3 * 3600L // 3-hour visible timeline (6 x 30 min)
+
+        fun windowStartSec(): Long {
+            val now = System.currentTimeMillis() / 1000
+            val halfHour = (now / 1800L) * 1800L
+            return halfHour + windowOffsetMin * 60L
+        }
+
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(10))
+        }
+        content.addView(page, lp(-1, -1))
+
+        // ---- Top section: 16:9 mini live preview (left) + Programme synopsis card (right)
+        val topRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+        val miniFrame = FrameLayout(this).apply {
+            background = shape(Color.rgb(5, 7, 11), 14, C.border)
+            clipToOutline = true
+        }
+        val miniLogo = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; alpha = 0.55f }
+        val miniPv = PlayerView(this).apply { useController = false; setShutterBackgroundColor(Color.TRANSPARENT); visibility = View.INVISIBLE }
+        val miniSpin = ProgressBar(this).apply { isIndeterminate = true; visibility = View.GONE; indeterminateTintList = ColorStateList.valueOf(C.accent) }
+        val miniQual = badge("", C.panel2, C.text).apply { visibility = View.GONE }
+        val miniChName = text("", 12f, Color.WHITE, 700).apply { setShadowLayer(4f, 0f, 1f, Color.BLACK) }
+        miniFrame.addView(miniLogo, FrameLayout.LayoutParams(dp(72), dp(72), Gravity.CENTER))
+        miniFrame.addView(miniPv, FrameLayout.LayoutParams(-1, -1))
+        miniFrame.addView(miniSpin, FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER))
+        val miniBadges = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        miniBadges.addView(badge("LIVE", C.red))
+        miniBadges.addView(miniQual, lp(-2, -2, l = 6))
+        miniFrame.addView(miniBadges, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply { setMargins(dp(10), dp(10), 0, 0) })
+        miniFrame.addView(miniChName, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(10), 0, dp(10), dp(8)) })
+        miniFrame.foreground = tvSelector(14)
+
+        val synCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = shape(C.panel, 14, C.border)
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+        }
+        val synTop = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val synMeta = text("", 12f, C.highlight, 800).apply { letterSpacing = 0.06f }
+        val synClock = text(timeFmt.format(Date()), 13f, C.muted, 700)
+        synTop.addView(synMeta, lp(0, -2, 1f))
+        synTop.addView(synClock)
+        synCard.addView(synTop)
+        val synTitle = text("Select a programme", 20f, Color.WHITE, 800, 1)
+        synCard.addView(synTitle, lp(-1, -2, t = 6))
+        val synDesc = text("", 13f, C.text2, 400, 2).apply { setLineSpacing(0f, 1.25f) }
+        synCard.addView(synDesc, lp(-1, 0, 1f, t = 6))
+
+        var focusedChannel: MediaItem? = null
+        var focusedEntry: EpgEntry? = null
+        var previewPending: Runnable? = null
+        var previewingUrl = ""
+
+        val synBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val watchBtn = pill("Watch channel", primary = true, iconRes = R.drawable.ic_play) {
+            focusedChannel?.let { ch -> withPin(ch) { playLive(ch, visible) } }
+        }
+        val catchupBtn = pill("Catch-up", iconRes = R.drawable.ic_replay) {
+            focusedChannel?.let { ch -> withPin(ch) { catchup(ch) } }
+        }.apply { visibility = View.GONE }
+        lateinit var favBtn: LinearLayout
+        favBtn = pill("Favourite", iconRes = R.drawable.ic_star) {
+            focusedChannel?.let { ch ->
+                toggleFavourite(ch)
+                toast(if (isFavourite(ch)) "★ Added to favourites" else "Removed from favourites")
+                (favBtn.getChildAt(1) as? TextView)?.text = if (isFavourite(ch)) "Favourited" else "Favourite"
+            }
+        }
+        synBtns.addView(watchBtn)
+        synBtns.addView(catchupBtn, lp(-2, dp(40), l = 8))
+        synBtns.addView(favBtn, lp(-2, dp(40), l = 8))
+        watchBtn.layoutParams = lp(-2, dp(40))
+        synCard.addView(synBtns, lp(-1, -2, t = 8))
+
+        val topH = dp(184)
+        topRow.addView(miniFrame, lp((topH * 16) / 9, topH, r = 14))
+        topRow.addView(synCard, lp(0, topH, 1f))
+        page.addView(topRow, lp(-1, topH, b = 10))
+
+        clockTick = object : Runnable {
+            override fun run() { synClock.text = timeFmt.format(Date()); main.postDelayed(this, 20_000) }
+        }.also { main.postDelayed(it, 20_000) }
+
+        val miniListener = object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                miniSpin.visibility = if (state == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
+                if (state == Player.STATE_READY) {
+                    miniPv.visibility = View.VISIBLE; miniLogo.visibility = View.GONE
+                    val q = LiveSession.qualityLabel(LiveSession.player)
+                    miniQual.text = q; miniQual.visibility = if (q.isEmpty()) View.GONE else View.VISIBLE
+                }
+            }
+            override fun onRenderedFirstFrame() {
+                miniPv.visibility = View.VISIBLE; miniLogo.visibility = View.GONE; miniSpin.visibility = View.GONE
+                val q = LiveSession.qualityLabel(LiveSession.player)
+                miniQual.text = q; miniQual.visibility = if (q.isEmpty()) View.GONE else View.VISIBLE
+            }
+            override fun onPlayerError(error: PlaybackException) {
+                val u = focusedChannel?.url ?: return
+                if (!LiveSession.triedFallback && u.endsWith(".m3u8")) {
+                    LiveSession.tune(this@MainActivity, u.removeSuffix(".m3u8") + ".ts", fallback = true, muted = previewMuted)
+                } else {
+                    miniSpin.visibility = View.GONE; miniPv.visibility = View.INVISIBLE; miniLogo.visibility = View.VISIBLE
+                }
+            }
+        }
+        fun detachMini() {
+            previewPending?.let { main.removeCallbacks(it) }; previewPending = null
+            LiveSession.player?.removeListener(miniListener)
+            miniPv.player = null
+        }
+        detachPreview = { detachMini() }
+        LiveSession.previewWaiting = true
+        clickable(miniFrame) { focusedChannel?.let { ch -> withPin(ch) { playLive(ch, visible) } } }
+
+        fun tuneMini(ch: MediaItem, immediate: Boolean = false) {
+            if (previewMode == "off") { miniPv.visibility = View.INVISIBLE; miniLogo.visibility = View.VISIBLE; return }
+            if (prefs.getString("pin", null) != null && isRestricted(ch)) { detachMini(); LiveSession.releaseNow(); miniPv.visibility = View.INVISIBLE; return }
+            if (LiveSession.isSameStream(ch.url)) {
+                previewingUrl = ch.url
+                val pl = LiveSession.claimPlayer(this)
+                pl.removeListener(miniListener); pl.addListener(miniListener)
+                pl.volume = if (previewMuted) 0f else 1f
+                miniPv.player = pl
+                val ready = pl.playbackState == Player.STATE_READY
+                miniPv.visibility = if (ready) View.VISIBLE else View.INVISIBLE
+                miniLogo.visibility = if (ready) View.GONE else View.VISIBLE
+                miniSpin.visibility = if (pl.playbackState == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
+                val q = LiveSession.qualityLabel(pl); miniQual.text = q; miniQual.visibility = if (q.isEmpty()) View.GONE else View.VISIBLE
+                return
+            }
+            if (previewMode == "click" && !immediate) return
+            previewPending?.let { main.removeCallbacks(it) }
+            previewPending = Runnable {
+                if (focusedChannel?.url != ch.url) return@Runnable
+                previewingUrl = ch.url
+                miniQual.visibility = View.GONE; miniPv.visibility = View.INVISIBLE; miniLogo.visibility = View.VISIBLE; miniSpin.visibility = View.VISIBLE
+                val pl = LiveSession.tune(this, ch.url, fallback = false, muted = previewMuted)
+                pl.removeListener(miniListener); pl.addListener(miniListener)
+                miniPv.player = pl
+            }.also { main.postDelayed(it, if (immediate) 0L else 500L) }
+        }
+
+        fun updateSynopsis(ch: MediaItem, entry: EpgEntry?) {
+            val chChanged = focusedChannel?.let { sameItem(it, ch) } != true
+            focusedChannel = ch
+            focusedEntry = entry
+            miniChName.text = displayName(ch.name)
+            if (chChanged) {
+                miniLogo.tag = ch.logoUrl; miniLogo.setImageDrawable(null)
+                if (ch.logoUrl.isNotBlank()) loadLogo(ch.logoUrl, miniLogo, 96)
+                tuneMini(ch)
+            }
+            val now = System.currentTimeMillis() / 1000
+            if (entry != null) {
+                val stateTag = when { entry.isNow(now) -> "ON NOW"; entry.isPast(now) -> "REPLAY"; else -> "UPCOMING" }
+                synMeta.text = "$stateTag · ${timeFmt.format(Date(entry.start * 1000))} – ${timeFmt.format(Date(entry.stop * 1000))} · ${displayName(ch.name)}"
+                synTitle.text = entry.title
+                synDesc.text = entry.description.ifBlank { ch.category }
+            } else {
+                synMeta.text = "LIVE · ${displayName(ch.name)}"
+                synTitle.text = displayName(ch.name)
+                synDesc.text = "No guide data available for this time slot."
+            }
+            catchupBtn.visibility = if (ch.catchup) View.VISIBLE else View.GONE
+            ((favBtn.getChildAt(1)) as? TextView)?.text = if (isFavourite(ch)) "Favourited" else "Favourite"
+        }
+
+        // ---- Control bar: Group picker chip + Timeline shift buttons + hint
+        val ctrlRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        lateinit var rebuildGrid: () -> Unit
+        val groupBtn = pill("Groups", iconRes = R.drawable.ic_list) {
+            showDrawer(
+                titleText = "TV Guide groups",
+                rows = groups.mapIndexed { idx, g ->
+                    DrawerRow(g.name, "%,d".format(g.count), idx == groupIndex) {
+                        groupIndex = idx
+                        closeDrawer()
+                        rebuildGrid()
+                    }
+                },
+                focusIndex = groupIndex
+            )
+        }
+        groupBtn.layoutParams = lp(-2, dp(38), r = 10)
+        ctrlRow.addView(groupBtn)
+        val earlierBtn = pill("◀ Earlier") { windowOffsetMin -= 90; rebuildGrid() }.apply { layoutParams = lp(-2, dp(38), r = 6) }
+        val nowBtn = pill("Now") { windowOffsetMin = 0; rebuildGrid() }.apply { layoutParams = lp(-2, dp(38), r = 6) }
+        val laterBtn = pill("Later ▶") { windowOffsetMin += 90; rebuildGrid() }.apply { layoutParams = lp(-2, dp(38), r = 10) }
+        ctrlRow.addView(earlierBtn); ctrlRow.addView(nowBtn); ctrlRow.addView(laterBtn)
+        ctrlRow.addView(text("▲▼ Channels · ◀▶ Time slots · OK Watch", 12f, C.faint, 500).apply { gravity = Gravity.END }, lp(0, -2, 1f))
+        page.addView(ctrlRow, lp(-1, -2, b = 8))
+
+        // ---- Timeline container (Header + ListView)
+        val gridWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = shape(C.rail, 14, C.border)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        val timeHeader = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(2), 0, dp(8)) }
+        val headerGroupLbl = text("", 12f, C.accent, 800).apply { letterSpacing = 0.08f }
+        timeHeader.addView(headerGroupLbl, lp(dp(190), -2, r = 10))
+        val slotLabels = (0 until 6).map { text("", 12f, C.muted, 700) }
+        slotLabels.forEach { timeHeader.addView(it, lp(0, -2, 1f)) }
+        gridWrap.addView(timeHeader)
+        gridWrap.addView(View(this).apply { setBackgroundColor(C.line) }, lp(-1, dp(1), b = 6))
+
+        val epgLoading = HashSet<String>()
+        lateinit var gridAdapter: BaseAdapter
+        val epgRefresh = Runnable { gridAdapter.notifyDataSetChanged() }
+
+        fun epgFor(ch: MediaItem): List<EpgEntry>? {
+            LiveSession.epgCache[ch.id]?.let { return it }
+            if (ch.id.isBlank()) return emptyList()
+            synchronized(epgLoading) { if (!epgLoading.add(ch.id)) return null }
+            epgPool.execute {
+                val list = try { Source.epg(p, ch.id) } catch (_: Exception) { emptyList() }
+                LiveSession.epgCache[ch.id] = list
+                list.firstOrNull { it.isNow() }?.let { LiveSession.nowCache[ch.id] = it }
+                synchronized(epgLoading) { epgLoading.remove(ch.id) }
+                main.removeCallbacks(epgRefresh)
+                main.postDelayed(epgRefresh, 220L)
+            }
+            return null
+        }
+
+        gridAdapter = object : BaseAdapter() {
+            override fun getCount() = visible.size
+            override fun getItem(pos: Int) = visible[pos]
+            override fun getItemId(pos: Int) = pos.toLong()
+            override fun getView(pos: Int, convertView: View?, parent: ViewGroup?): View {
+                val row = (convertView as? LinearLayout) ?: LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = AbsListView.LayoutParams(-1, dp(56))
+                    val chCell = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                    val lBox = FrameLayout(this@MainActivity).apply { background = shape(C.panel2, 8) }
+                    lBox.addView(text("", 10f, C.muted, 800).apply { gravity = Gravity.CENTER }, FrameLayout.LayoutParams(-1, -1))
+                    lBox.addView(ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setPadding(dp(3), dp(3), dp(3), dp(3)) }, FrameLayout.LayoutParams(-1, -1))
+                    chCell.addView(lBox, lp(dp(38), dp(38), r = 8))
+                    chCell.addView(text("", 13f, C.text, 700), lp(0, -2, 1f))
+                    addView(chCell, lp(dp(190), -1, r = 10))
+                    val slotsRow = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                    addView(slotsRow, lp(0, -1, 1f))
+                }
+                val ch = visible[pos]
+                val chCell = row.getChildAt(0) as LinearLayout
+                val lBox = chCell.getChildAt(0) as FrameLayout
+                val initTv = lBox.getChildAt(0) as TextView
+                val logoImg = lBox.getChildAt(1) as ImageView
+                val nameTv = chCell.getChildAt(1) as TextView
+                initTv.text = LiveSession.initialsOf(ch.name)
+                initTv.visibility = if (ch.logoUrl.isBlank() || synchronized(failedLogos) { ch.logoUrl in failedLogos }) View.VISIBLE else View.INVISIBLE
+                logoImg.tag = ch.logoUrl; logoImg.setImageDrawable(null)
+                if (ch.logoUrl.isNotBlank()) loadLogo(ch.logoUrl, logoImg, 44)
+                nameTv.text = displayName(ch.name)
+
+                val slotsRow = row.getChildAt(1) as LinearLayout
+                slotsRow.removeAllViews()
+                val winStart = windowStartSec()
+                val winEnd = winStart + windowDurationSec
+                val now = System.currentTimeMillis() / 1000
+                val entries = epgFor(ch)
+                val overlapping = entries?.filter { it.stop > winStart && it.start < winEnd }.orEmpty()
+
+                fun addBlock(titleText: String, subText: String, weight: Float, isNow: Boolean, entry: EpgEntry?) {
+                    val block = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(10), dp(4), dp(10), dp(4))
+                        val bg = if (isNow) Color.argb(42, Color.red(C.highlight), Color.green(C.highlight), Color.blue(C.highlight)) else C.panel
+                        val border = if (isNow) C.highlight else C.border
+                        background = focusable(bg, 10, border)
+                        isClickable = true; isFocusable = true
+                    }
+                    block.addView(text(titleText, 13f, if (entry == null) C.muted else Color.WHITE, if (entry == null) 500 else 700))
+                    if (subText.isNotBlank()) block.addView(text(subText, 11f, if (isNow) C.highlight else C.muted, 500).apply { setPadding(0, dp(2), 0, 0) })
+                    block.setOnFocusChangeListener { _, has -> if (has) updateSynopsis(ch, entry) }
+                    block.setOnClickListener {
+                        if (entry == null || entry.isNow(now)) withPin(ch) { playLive(ch, visible) }
+                        else if (entry.isPast(now) && ch.catchup) {
+                            val url = Source.timeshiftUrl(p, ch.id, entry.serverStart, entry.durationMinutes)
+                            if (url != null) { detachMini(); LiveSession.releaseNow(); addRecent(ch); startPlayer(url, "${displayName(ch.name)} · ${entry.title}", live = false) }
+                            else epgDetails(ch, entry, visible)
+                        } else epgDetails(ch, entry, visible)
+                    }
+                    slotsRow.addView(block, lp(0, dp(48), weight, r = 5))
+                }
+
+                if (entries == null) {
+                    addBlock("Loading guide…", "", 1f, false, null)
+                } else if (overlapping.isEmpty()) {
+                    addBlock("No guide data · Watch live", displayName(ch.name), 1f, false, null)
+                } else {
+                    var cursor = winStart
+                    overlapping.take(6).forEach { e ->
+                        val s = e.start.coerceAtLeast(winStart)
+                        val end = e.stop.coerceAtMost(winEnd)
+                        if (s > cursor + 300) {
+                            val gapW = ((s - cursor).toFloat() / windowDurationSec).coerceAtLeast(0.08f)
+                            addBlock("—", "", gapW, false, null)
+                        }
+                        val w = ((end - s).toFloat() / windowDurationSec).coerceAtLeast(0.12f)
+                        addBlock(e.title, timeFmt.format(Date(e.start * 1000)), w, e.isNow(now), e)
+                        cursor = end
+                    }
+                    if (cursor < winEnd - 600) {
+                        val rem = ((winEnd - cursor).toFloat() / windowDurationSec).coerceAtLeast(0.10f)
+                        addBlock("—", "", rem, false, null)
+                    }
+                }
+                return row
+            }
+        }
+
+        val gridList = ListView(this).apply {
+            divider = null; dividerHeight = dp(6); adapter = gridAdapter
+            itemsCanFocus = true; isVerticalScrollBarEnabled = false
+            selector = ColorDrawableTransparent()
+        }
+        gridWrap.addView(gridList, lp(-1, 0, 1f))
+        page.addView(gridWrap, lp(-1, 0, 1f))
+
+        fun publishGroups() {
+            LiveSession.groups = groups.map { g ->
+                val list = when (g.name) {
+                    "All channels" -> base
+                    "Favourites" -> favourites().filter { it.kind == "live" }
+                    "Recently watched" -> recent().filter { it.kind == "live" }
+                    else -> cats[g.name] ?: emptyList()
+                }
+                ChannelGroup(g.name, list)
+            }
+            LiveSession.activeGroupName = groups.getOrNull(groupIndex)?.name ?: "All channels"
+        }
+
+        rebuildGrid = {
+            val g = groups.getOrNull(groupIndex)?.name ?: "All channels"
+            liveGroupName = g
+            ((groupBtn.getChildAt(1)) as? TextView)?.text = "$g ▾"
+            headerGroupLbl.text = g.uppercase()
+            val ws = windowStartSec()
+            val now = System.currentTimeMillis() / 1000
+            slotLabels.forEachIndexed { i, tv ->
+                val t0 = ws + i * 1800L
+                val isCurrentSlot = now in t0 until (t0 + 1800L)
+                tv.text = timeFmt.format(Date(t0 * 1000)) + if (isCurrentSlot) " ●" else ""
+                tv.setTextColor(if (isCurrentSlot) C.highlight else C.muted)
+            }
+            visible = when (g) {
+                "All channels" -> base
+                "Favourites" -> favourites().filter { it.kind == "live" }
+                "Recently watched" -> recent().filter { it.kind == "live" }
+                else -> cats[g] ?: emptyList()
+            }
+            publishGroups()
+            gridAdapter.notifyDataSetChanged()
+            visible.firstOrNull()?.let { ch ->
+                val cur = LiveSession.epgCache[ch.id]?.firstOrNull { it.isNow() } ?: LiveSession.nowCache[ch.id]
+                updateSynopsis(ch, cur)
+            }
+        }
+
+        resumePreview = {
+            val url = prefs.getString("last_live_url", null)
+            val ch = visible.firstOrNull { it.url == url } ?: focusedChannel
+            if (ch != null) tuneMini(ch, immediate = true)
+        }
+        rebuildGrid()
+        gridList.post { gridList.requestFocus() }
+    }
+
+    private fun ColorDrawableTransparent() = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
 
     // ---------------------------------------------------------------- browse screen (groups | list or grid | preview)
 
@@ -1170,6 +1825,15 @@ class MainActivity : Activity() {
         foldChip.setOnClickListener { showGroups() }
         if (foldable) tools.addView(foldChip, lp(-2, dp(44), r = 10))
         tools.addView(box, lp(0, dp(44), 1f))
+        // Preview pane for live TV on wide screens (created before tools so mute button can wire to it).
+        val previewPane = if (kind == "live" && wide) PreviewPane(overlay) else null
+        var muteBtn: FrameLayout? = null
+        fun syncMuteIcon() {
+            val img = muteBtn?.getChildAt(0) as? ImageView ?: return
+            img.setImageResource(if (previewMuted) R.drawable.ic_mute else R.drawable.ic_audio)
+            img.imageTintList = ColorStateList.valueOf(if (previewMuted) C.muted else C.text)
+        }
+
         if (grid) {
             val sortBtn = pill("Default order") {}
             sortBtn.setOnClickListener {
@@ -1179,6 +1843,14 @@ class MainActivity : Activity() {
             }
             tools.addView(sortBtn, lp(-2, dp(44), l = 10))
         } else if (kind == "live") {
+            if (previewPane != null) {
+                val mb = iconButton(if (previewMuted) R.drawable.ic_mute else R.drawable.ic_audio, "Mute preview") {
+                    previewPane.toggleMute(); syncMuteIcon()
+                }
+                muteBtn = mb
+                tools.addView(mb, lp(dp(44), dp(44), l = 10))
+                onMuteKey = { previewPane.toggleMute(); syncMuteIcon() }
+            }
             tools.addView(iconButton(R.drawable.ic_sort, "Sort A to Z") { sort = if (sort == 2) 0 else 2; render(); toast(if (sort == 2) "Sorted A–Z" else "Provider order") }, lp(dp(44), dp(44), l = 10))
         }
         if (kind in setOf("live", "vod", "series")) tools.addView(iconButton(R.drawable.ic_replay, "Refresh") { load(kind, guide, refresh = true) }, lp(dp(44), dp(44), l = 10))
@@ -1191,8 +1863,6 @@ class MainActivity : Activity() {
         val countLabel = text("", 12f, C.muted).apply { setPadding(dp(4), 0, 0, dp(8)) }
         mainPane.addView(countLabel)
 
-        // Preview pane for live TV on wide screens.
-        val previewPane = if (kind == "live" && wide) PreviewPane(overlay) else null
         previewPane?.let {
             if (overlay) {
                 stack.addView(it.video, 0, FrameLayout.LayoutParams(-1, -1))
@@ -1202,6 +1872,22 @@ class MainActivity : Activity() {
                 row.addView(View(this).apply { setBackgroundColor(C.line) }, LinearLayout.LayoutParams(dp(1), -1))
                 row.addView(it.view, lp(0, -1, 1f))
             }
+            LiveSession.previewWaiting = true
+            detachPreview = { it.detach() }
+        }
+
+        fun publishLiveGroups() {
+            if (kind != "live") return
+            LiveSession.groups = groups.map { g ->
+                val list = when (g.name) {
+                    allLabel -> base
+                    "Favourites" -> if (specials.isNotEmpty()) favourites().filter { it.kind == "live" } else base.filter { it.category == g.name }
+                    "Recently watched" -> if (specials.isNotEmpty()) recent().filter { it.kind == "live" } else base.filter { it.category == g.name }
+                    else -> cats[g.name] ?: emptyList()
+                }
+                ChannelGroup(g.name, list)
+            }
+            LiveSession.activeGroupName = groups.getOrNull(groupIndex)?.name ?: allLabel
         }
 
         fun select(item: MediaItem) {
@@ -1223,34 +1909,26 @@ class MainActivity : Activity() {
             adapter = RowAdapter(kind, mixed) { visible to selected }
             collection = ListView(this).apply {
                 divider = null; dividerHeight = dp(4); this.adapter = adapter; isFastScrollEnabled = true
-                selector = tvSelector(12); setDrawSelectorOnTop(true); clipToPadding = false; setPadding(0, 0, 0, dp(16))
+                selector = tvSelector(12); setDrawSelectorOnTop(true); clipToPadding = false; setPadding(0, 0, 0, dp(12))
             }
         }
         mainPane.addView(collection, lp(-1, 0, 1f))
 
-        // TV remote: arrows move between the groups column, the search bar and the list (never into the preview pane).
+        if (kind == "live" && medium) {
+            val okHint = if (previewPane != null && previewMode == "click") "OK Preview / Watch" else "OK Watch"
+            mainPane.addView(text("$okHint · Hold OK ★ · ◀ Groups · ☰ Options", 11f, C.faint, 500).apply {
+                gravity = Gravity.CENTER; setPadding(dp(4), dp(6), dp(4), dp(8))
+            }, lp(-1, -2))
+        }
+
+        // TV remote: arrows move between the groups column, the search bar and the list.
         collection.id = View.generateViewId()
         if (searchInput.id == View.NO_ID) searchInput.id = View.generateViewId()
         collection.nextFocusUpId = searchInput.id
         collection.nextFocusRightId = if (overlay) collection.id else previewPane?.videoId ?: collection.id
         previewPane?.linkLeft(collection.id)
-        // See-through style: Right goes straight to the schedule; Back hides the panels to watch, any key brings them back.
         if (overlay && previewPane != null) {
             previewPane.onFirstRow = { id -> collection.nextFocusRightId = if (id != View.NO_ID) id else collection.id }
-            stack.setOnKeyListener { _, code, ev ->
-                if (row.visibility == View.VISIBLE || code == KeyEvent.KEYCODE_BACK) false
-                else {
-                    if (ev.action == KeyEvent.ACTION_UP) {
-                        if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) selected?.let { previewPane.onWatch?.invoke(it) }
-                        else { row.visibility = View.VISIBLE; stack.isFocusable = false; collection.requestFocus() }
-                    }
-                    true
-                }
-            }
-            back = {
-                if (row.visibility == View.VISIBLE) { row.visibility = View.INVISIBLE; stack.isFocusable = true; stack.requestFocus() }
-                else { row.visibility = View.VISIBLE; stack.isFocusable = false; onBack() }
-            }
         }
         searchInput.nextFocusDownId = collection.id
         groupList?.let { gl ->
@@ -1272,6 +1950,7 @@ class MainActivity : Activity() {
             list = when (sort) { 1 -> list.sortedByDescending { it.added }; 2 -> list.sortedBy { it.name.lowercase() }; else -> list }
             visible = list
             adapter.notifyDataSetChanged()
+            publishLiveGroups()
             val noun = when (kind) { "live" -> "channels"; "vod" -> "movies"; "series" -> "series"; "episode" -> "episodes"; else -> "items" }
             countLabel.text = if (list.isEmpty()) "Nothing here yet" else "%,d %s".format(list.size, noun)
             if (selected == null || list.none { sameItem(it, selected!!) }) list.firstOrNull()?.let { if (details != null || previewPane != null) select(it) }
@@ -1291,12 +1970,27 @@ class MainActivity : Activity() {
         collection.setOnItemClickListener { _, _, position, _ ->
             val item = visible.getOrNull(position) ?: return@setOnItemClickListener
             val again = selected?.let { sameItem(it, item) } == true
-            if (sidePane && !again && !(kind == "live" && guide)) { select(item); adapter.notifyDataSetChanged(); return@setOnItemClickListener }
+            if (kind == "live" && !guide && previewPane != null) {
+                when (previewMode) {
+                    "click" -> if (!previewPane.isPreviewing(item)) {
+                        selected = item
+                        previewPane.show(item, visible, triggerNow = true)
+                        adapter.notifyDataSetChanged()
+                        return@setOnItemClickListener
+                    }
+                    "auto" -> if (!again) {
+                        select(item); adapter.notifyDataSetChanged(); return@setOnItemClickListener
+                    }
+                    // "off": 1st OK opens full screen directly
+                }
+            } else if (sidePane && !again && !(kind == "live" && guide)) {
+                select(item); adapter.notifyDataSetChanged(); return@setOnItemClickListener
+            }
             when {
                 mixed -> openMixed(item, visible)
                 kind == "live" && guide && !wide -> withPin(item) { showEpg(item, visible) }
                 kind == "live" && guide -> { select(item); adapter.notifyDataSetChanged() }
-                else -> openItem(item, visible) { browse(kind, data, title, guide, active, onBack) }
+                else -> { publishLiveGroups(); openItem(item, visible) { browse(kind, data, title, guide, active, onBack) } }
             }
         }
         collection.setOnItemLongClickListener { _, _, position, _ ->
@@ -1306,6 +2000,7 @@ class MainActivity : Activity() {
                 toggleFavourite(item)
                 toast(if (isFavourite(item)) "★ Added to favourites" else "Removed from favourites")
                 adapter.notifyDataSetChanged()
+                publishLiveGroups()
                 if (groups.getOrNull(groupIndex)?.name == "Favourites") render()
             } else itemMenu(item, visible)
             true
@@ -1317,7 +2012,7 @@ class MainActivity : Activity() {
                 if (ev.action == KeyEvent.ACTION_DOWN) showGroups(); true
             } else false
         }
-        // TV remotes: moving focus over a row updates the preview / details.
+        // TV remotes: moving focus over a row updates details / schedules live preview without black flashes.
         collection.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (sidePane) visible.getOrNull(position)?.let { select(it); adapter.notifyDataSetChanged() }
@@ -1325,11 +2020,21 @@ class MainActivity : Activity() {
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
         if (previewPane != null) resumePreview = {
+            // Sync back if the user switched groups or zapped channels inside PlayerActivity.
+            val activeGrp = LiveSession.activeGroupName
+            val gi = if (activeGrp.isNotBlank()) groups.indexOfFirst { it.name == activeGrp } else -1
+            if (gi >= 0 && gi != groupIndex) {
+                groupIndex = gi
+                groupAdapter.notifyDataSetChanged()
+                if (folded) fold(true)
+                render()
+            }
             val url = prefs.getString("last_live_url", null)
             val item = visible.firstOrNull { it.url == url } ?: selected
             if (item != null) {
                 selected = item
-                previewPane.show(item, visible, force = true)
+                previewPane.reclaimOrShow(item, visible)
+                syncMuteIcon()
                 adapter.notifyDataSetChanged()
                 val pos = visible.indexOfFirst { sameItem(it, item) }
                 if (pos >= 0) collection.setSelection(pos)
@@ -1340,7 +2045,7 @@ class MainActivity : Activity() {
             groupSpinner?.setSelection(groupIndex)
             collection.post { collection.requestFocus(); collection.setSelection(0) }
         }
-        previewPane?.onWatch = { item -> openItem(item, visible) { browse(kind, data, title, guide, active, onBack) } }
+        previewPane?.onWatch = { item -> publishLiveGroups(); openItem(item, visible) { browse(kind, data, title, guide, active, onBack) } }
         details?.onOpen = { item -> openItem(item, visible) { browse(kind, data, title, guide, active, onBack) } }
         render()
     }
@@ -1549,8 +2254,12 @@ class MainActivity : Activity() {
         }
         val video = FrameLayout(this@MainActivity).apply { background = if (seeThrough) shape(Color.BLACK, 0) else shape(Color.rgb(5, 7, 11), 16, C.border); clipToOutline = true }
         var onFirstRow: ((Int) -> Unit)? = null
-        private val playerView = PlayerView(this@MainActivity).apply { useController = false; setShutterBackgroundColor(Color.rgb(5, 7, 11)) }
-        private val hint = text("Video preview · press OK again for full screen", 13f, C.faint).apply { gravity = Gravity.CENTER }
+        private val playerView = PlayerView(this@MainActivity).apply { useController = false; setShutterBackgroundColor(Color.TRANSPARENT); visibility = View.INVISIBLE }
+        private val logoBackdrop = ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.FIT_CENTER; alpha = 0.55f }
+        private val bufferSpinner = ProgressBar(this@MainActivity).apply { isIndeterminate = true; visibility = View.GONE; indeterminateTintList = ColorStateList.valueOf(C.accent) }
+        private val hint = text("", 13f, C.muted).apply { gravity = Gravity.CENTER; setPadding(dp(16), 0, dp(16), 0) }
+        private val qualityBadge = badge("", C.panel2, C.text).apply { visibility = View.GONE }
+        private val muteBadge = badge("MUTED", C.panel2, C.muted).apply { visibility = if (previewMuted) View.VISIBLE else View.GONE }
         private val chName = text("", 15f, C.text, 700)
         private val bigName = text("", 22f, C.text, 800, 2)
         private val nowLabel = text("", 11f, C.highlight, 800).apply { letterSpacing = 0.08f }
@@ -1558,27 +2267,86 @@ class MainActivity : Activity() {
         private val nowDesc = text("", 13f, C.muted, 400, 2).apply { setLineSpacing(0f, 1.25f) }
         private val upcoming = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
         private var current: MediaItem? = null
+        private var playingItem: MediaItem? = null
         private var pending: Runnable? = null
-        private var triedTs = false
         private var leftId = View.NO_ID
         var onWatch: ((MediaItem) -> Unit)? = null
         val videoId: Int get() = video.id
+
+        private val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                bufferSpinner.visibility = if (state == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
+                if (state == Player.STATE_READY) {
+                    playerView.visibility = View.VISIBLE
+                    logoBackdrop.visibility = View.GONE
+                    hint.visibility = View.GONE
+                    refreshQuality()
+                }
+            }
+            override fun onRenderedFirstFrame() {
+                playerView.visibility = View.VISIBLE
+                logoBackdrop.visibility = View.GONE
+                bufferSpinner.visibility = View.GONE
+                hint.visibility = View.GONE
+                refreshQuality()
+            }
+            override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) = refreshQuality()
+            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) = refreshQuality()
+            override fun onPlayerError(error: PlaybackException) {
+                val url = playingItem?.url ?: return
+                if (!LiveSession.triedFallback && url.endsWith(".m3u8")) {
+                    LiveSession.tune(this@MainActivity, url.removeSuffix(".m3u8") + ".ts", fallback = true, muted = previewMuted)
+                } else {
+                    bufferSpinner.visibility = View.GONE
+                    playerView.visibility = View.INVISIBLE
+                    logoBackdrop.visibility = View.VISIBLE
+                    hint.text = "Preview unavailable · press OK for full screen"
+                    hint.visibility = View.VISIBLE
+                }
+            }
+        }
+
+        private fun refreshQuality() {
+            val q = LiveSession.qualityLabel(LiveSession.player)
+            if (q.isEmpty()) qualityBadge.visibility = View.GONE
+            else { qualityBadge.text = q; qualityBadge.visibility = View.VISIBLE }
+        }
+
+        fun isPreviewing(item: MediaItem): Boolean =
+            playingItem?.let { sameItem(it, item) } == true && LiveSession.isSameStream(item.url)
+
+        fun toggleMute() {
+            previewMuted = !previewMuted
+            LiveSession.player?.volume = if (previewMuted) 0f else 1f
+            muteBadge.visibility = if (previewMuted) View.VISIBLE else View.GONE
+            toast(if (previewMuted) "Preview muted" else "Preview sound on")
+        }
+
+        fun detach() {
+            pending?.let { main.removeCallbacks(it) }; pending = null
+            LiveSession.player?.removeListener(listener)
+            playerView.player = null
+        }
+
         /** Remote: Right from the channel list lands on the small TV (OK = full screen), Down goes into the schedule, Left goes back. */
         fun linkLeft(id: Int) {
             leftId = id
             video.nextFocusLeftId = id; video.nextFocusRightId = video.id; video.nextFocusUpId = video.id
             for (i in 0 until upcoming.childCount) upcoming.getChildAt(i).nextFocusLeftId = id
         }
+
         init {
-            video.addView(hint, FrameLayout.LayoutParams(-1, -1))
+            video.addView(logoBackdrop, FrameLayout.LayoutParams(dp(110), dp(110), Gravity.CENTER))
             video.addView(playerView, FrameLayout.LayoutParams(-1, -1))
-            val badges = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            badges.addView(badge("LIVE", C.red)); badges.addView(View(this@MainActivity), lp(dp(6), 1))
+            video.addView(bufferSpinner, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.CENTER))
+            video.addView(hint, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(42) })
+            val badges = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            badges.addView(badge("LIVE", C.red))
+            badges.addView(qualityBadge, lp(-2, -2, l = 6))
+            badges.addView(muteBadge, lp(-2, -2, l = 6))
             if (seeThrough) {
-                badges.addView(chName.apply { setShadowLayer(6f, 0f, 1f, Color.BLACK) }, lp(-2, -2, l = 4))
-                badges.gravity = Gravity.CENTER_VERTICAL
+                badges.addView(chName.apply { setShadowLayer(6f, 0f, 1f, Color.BLACK) }, lp(-2, -2, l = 8))
                 video.addView(badges, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply { setMargins(0, dp(18), dp(24), 0) })
-                hint.text = ""
             } else {
                 video.addView(badges, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply { setMargins(dp(12), dp(12), 0, 0) })
                 video.addView(chName, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(14), 0, 0, dp(12)) })
@@ -1597,41 +2365,110 @@ class MainActivity : Activity() {
             view.addView(text("SCHEDULE", 11f, C.soft, 800).apply { letterSpacing = 0.1f }, lp(-1, -2, t = 10))
             view.addView(ScrollView(this@MainActivity).apply { isFocusable = false; addView(upcoming) }, if (seeThrough) lp(-1, dp(4 * 42 + 4), t = 4) else lp(-1, 0, 1f, t = 4))
         }
-        fun show(item: MediaItem, siblings: List<MediaItem>?, restartVideo: Boolean = true, force: Boolean = false) {
+
+        private fun updateBackdropLogo(item: MediaItem) {
+            logoBackdrop.tag = item.logoUrl
+            logoBackdrop.setImageDrawable(null)
+            if (item.logoUrl.isNotBlank()) loadLogo(item.logoUrl, logoBackdrop, 140)
+        }
+
+        fun show(item: MediaItem, siblings: List<MediaItem>?, restartVideo: Boolean = true, force: Boolean = false, triggerNow: Boolean = false) {
             val changed = current?.let { sameItem(it, item) } != true
             current = item
             chName.text = displayName(item.name)
             bigName.text = displayName(item.name)
-            if (!changed && !force) return
-            nowLabel.text = ""; nowTitle.text = ""; nowDesc.text = item.category; upcoming.removeAllViews(); video.nextFocusDownId = video.id; onFirstRow?.invoke(View.NO_ID)
-            loadGuide(item)
-            if (restartVideo) {
-                pending?.let { main.removeCallbacks(it) }
-                preview?.stop()
-                val restricted = prefs.getString("pin", null) != null && isRestricted(item)
-                hint.text = if (restricted) "Protected by parental PIN" else if (seeThrough) "" else "Video preview · press OK again for full screen"
-                if (!restricted) pending = Runnable { startPreview(item) }.also { main.postDelayed(it, if (force) 900L else 650L) }
+            if (changed || force) {
+                nowLabel.text = ""; nowTitle.text = ""; nowDesc.text = item.category; upcoming.removeAllViews(); video.nextFocusDownId = video.id; onFirstRow?.invoke(View.NO_ID)
+                loadGuide(item)
+            }
+            if (!restartVideo) return
+
+            pending?.let { main.removeCallbacks(it) }; pending = null
+            val restricted = prefs.getString("pin", null) != null && isRestricted(item)
+            if (restricted) {
+                detach(); LiveSession.releaseNow(); playingItem = null
+                playerView.visibility = View.INVISIBLE; bufferSpinner.visibility = View.GONE; qualityBadge.visibility = View.GONE
+                logoBackdrop.visibility = View.GONE
+                hint.text = "Protected by parental PIN"; hint.visibility = View.VISIBLE
+                return
+            }
+
+            if (previewMode == "off") {
+                detach(); LiveSession.releaseNow(); playingItem = null
+                playerView.visibility = View.INVISIBLE; bufferSpinner.visibility = View.GONE; qualityBadge.visibility = View.GONE
+                updateBackdropLogo(item); logoBackdrop.visibility = View.VISIBLE
+                hint.text = if (seeThrough) "" else "Preview off · press OK to watch full screen"
+                hint.visibility = if (seeThrough) View.GONE else View.VISIBLE
+                return
+            }
+
+            // If this channel is already playing in LiveSession, attach immediately with zero re-buffer.
+            if (LiveSession.isSameStream(item.url)) {
+                attachRunning(item)
+                return
+            }
+
+            if (previewMode == "click" && !triggerNow) {
+                if (playingItem == null) {
+                    updateBackdropLogo(item); logoBackdrop.visibility = View.VISIBLE
+                    hint.text = if (seeThrough) "" else "Press OK to preview · OK again for full screen"
+                    hint.visibility = if (seeThrough) View.GONE else View.VISIBLE
+                }
+                return
+            }
+
+            // Smooth scroll: do NOT stop the current preview immediately! Only switch once highlight settles (~500 ms).
+            val delay = if (triggerNow) 0L else if (force) 150L else 500L
+            pending = Runnable { startPreview(item) }.also { main.postDelayed(it, delay) }
+        }
+
+        /** Reclaims the still-playing ExoPlayer on return from PlayerActivity with zero re-buffer. */
+        fun reclaimOrShow(item: MediaItem, siblings: List<MediaItem>?) {
+            muteBadge.visibility = if (previewMuted) View.VISIBLE else View.GONE
+            if (LiveSession.isSameStream(item.url) && previewMode != "off") {
+                current = item
+                chName.text = displayName(item.name)
+                bigName.text = displayName(item.name)
+                loadGuide(item)
+                attachRunning(item)
+            } else {
+                show(item, siblings, force = true)
             }
         }
+
+        private fun attachRunning(item: MediaItem) {
+            playingItem = item
+            val pl = LiveSession.claimPlayer(this@MainActivity)
+            pl.removeListener(listener)
+            pl.addListener(listener)
+            pl.volume = if (previewMuted) 0f else 1f
+            playerView.player = pl
+            muteBadge.visibility = if (previewMuted) View.VISIBLE else View.GONE
+            val ready = pl.playbackState == Player.STATE_READY
+            playerView.visibility = if (ready) View.VISIBLE else View.INVISIBLE
+            bufferSpinner.visibility = if (pl.playbackState == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
+            logoBackdrop.visibility = if (ready) View.GONE else View.VISIBLE
+            hint.visibility = View.GONE
+            refreshQuality()
+        }
+
         private fun startPreview(item: MediaItem) {
             if (current?.let { sameItem(it, item) } != true) return
-            val pl = preview ?: buildPreview().also { preview = it }
+            if (LiveSession.isSameStream(item.url)) { attachRunning(item); return }
+            playingItem = item
+            qualityBadge.visibility = View.GONE
+            updateBackdropLogo(item)
+            logoBackdrop.visibility = View.VISIBLE
+            playerView.visibility = View.INVISIBLE
+            bufferSpinner.visibility = View.VISIBLE
+            hint.visibility = View.GONE
+            muteBadge.visibility = if (previewMuted) View.VISIBLE else View.GONE
+            val pl = LiveSession.tune(this@MainActivity, item.url, fallback = false, muted = previewMuted)
+            pl.removeListener(listener)
+            pl.addListener(listener)
             playerView.player = pl
-            triedTs = false
-            pl.setMediaItem(ExoItem.fromUri(item.url)); pl.prepare(); pl.playWhenReady = true
         }
-        private fun buildPreview(): ExoPlayer {
-            val http = DefaultHttpDataSource.Factory().setUserAgent(Source.USER_AGENT).setAllowCrossProtocolRedirects(true)
-            return ExoPlayer.Builder(this@MainActivity).setMediaSourceFactory(DefaultMediaSourceFactory(Source.guarded(DefaultDataSource.Factory(this@MainActivity, http)))).build().apply {
-                addListener(object : Player.Listener {
-                    override fun onPlayerError(error: PlaybackException) {
-                        val url = current?.url ?: return
-                        if (!triedTs && url.endsWith(".m3u8")) { triedTs = true; setMediaItem(ExoItem.fromUri(url.removeSuffix(".m3u8") + ".ts")); prepare(); playWhenReady = true }
-                        else hint.text = "Preview unavailable"
-                    }
-                })
-            }
-        }
+
         private fun loadGuide(item: MediaItem) {
             val p = profile ?: return
             if (p.type != "xtream") return
@@ -1668,30 +2505,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun stopPreview() { preview?.release(); preview = null }
+    private fun stopPreview() { detachPreview?.invoke(); LiveSession.releaseNow() }
 
     // ---------------------------------------------------------------- images
 
-    private fun loadLogo(url: String, target: ImageView, sizeDp: Int = 96) {
-        logoCache.get(url)?.let { target.setImageBitmap(it); return }
-        if (synchronized(failedLogos) { url in failedLogos }) return
-        logoPool.execute {
-            if (target.tag != url) return@execute
-            try {
-                val bytes = Source.fetch(url, 5000, 8000)
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                var sample = 1
-                val want = dp(sizeDp)
-                while (bounds.outWidth / (sample * 2) >= want && bounds.outHeight / (sample * 2) >= want) sample *= 2
-                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
-                if (bitmap != null) {
-                    logoCache.put(url, bitmap)
-                    runOnUiThread { if (target.tag == url) target.setImageBitmap(bitmap) }
-                } else synchronized(failedLogos) { failedLogos.add(url) }
-            } catch (_: Exception) { synchronized(failedLogos) { failedLogos.add(url) } }
-        }
-    }
+    private fun loadLogo(url: String, target: ImageView, sizeDp: Int = 96) =
+        LiveSession.loadLogo(this, url, target, sizeDp)
 
     private fun groupOrderKey(kind: String) = "group_order|$kind|${profile?.base}"
     private fun groupOrder(kind: String): List<String> = try {
@@ -1969,35 +2788,18 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- favourites & recent
 
-    private fun itemJson(i: MediaItem) = JSONObject().put("id", i.id).put("name", i.name).put("url", i.url).put("category", i.category)
-        .put("kind", i.kind).put("epgId", i.epgId).put("catchup", i.catchup).put("seriesId", i.seriesId).put("logoUrl", i.logoUrl)
-        .put("archiveDays", i.archiveDays).put("rating", i.rating).put("num", i.num)
-    private fun jsonItem(o: JSONObject) = MediaItem(o.optString("id"), o.optString("name"), o.optString("url"), o.optString("category"), o.optString("kind"),
-        o.optString("epgId"), o.optBoolean("catchup"), o.optString("seriesId"), o.optString("logoUrl"), o.optInt("archiveDays"), o.optString("rating"), 0L, o.optInt("num"))
-    private fun storedList(key: String): List<MediaItem> = try {
-        val arr = JSONArray(prefs.getString("$key|${profile?.base}", "[]")); (0 until arr.length()).map { jsonItem(arr.getJSONObject(it)) }
-    } catch (_: Exception) { emptyList() }
-    private fun storeList(key: String, list: List<MediaItem>) {
-        val arr = JSONArray(); list.forEach { arr.put(itemJson(it)) }
-        prefs.edit().putString("$key|${profile?.base}", arr.toString()).apply()
-    }
-    private fun sameItem(a: MediaItem, b: MediaItem) = a.kind == b.kind && a.id == b.id
-    private fun favourites() = storedList("fav_items")
-    private fun isFavourite(item: MediaItem) = favourites().any { sameItem(it, item) }
-    private fun toggleFavourite(item: MediaItem) {
-        val list = favourites().toMutableList()
-        if (list.removeAll { sameItem(it, item) }.not()) list.add(item)
-        storeList("fav_items", list)
-    }
+    private fun storedList(key: String): List<MediaItem> = LiveSession.storedList(prefs, key, profile?.base)
+    private fun storeList(key: String, list: List<MediaItem>) = LiveSession.storeList(prefs, key, list, profile?.base)
+    private fun sameItem(a: MediaItem, b: MediaItem) = LiveSession.sameItem(a, b)
+    private fun favourites() = LiveSession.favourites(prefs, profile?.base)
+    private fun isFavourite(item: MediaItem) = LiveSession.isFavourite(prefs, item, profile?.base)
+    private fun toggleFavourite(item: MediaItem) { LiveSession.toggleFavourite(prefs, item, profile?.base) }
     private fun recent() = storedList("recent_items")
-    private fun addRecent(item: MediaItem) {
-        if (item.kind == "series") return
-        storeList("recent_items", (listOf(item) + recent().filterNot { sameItem(it, item) }).take(30))
-    }
+    private fun addRecent(item: MediaItem) = LiveSession.addRecent(prefs, item, profile?.base)
 
     // ---------------------------------------------------------------- opening items
 
-    private fun isRestricted(item: MediaItem) = Regex("adult|xxx|18\\+|porn", RegexOption.IGNORE_CASE).containsMatchIn(item.category + " " + item.name)
+    private fun isRestricted(item: MediaItem) = LiveSession.isRestricted(item)
 
     private fun withPin(item: MediaItem, go: () -> Unit) {
         val pin = prefs.getString("pin", null)
@@ -2028,36 +2830,73 @@ class MainActivity : Activity() {
     }
 
     private fun itemMenu(item: MediaItem, siblings: List<MediaItem>) {
-        val actions = mutableListOf(if (isFavourite(item)) "Remove from favourites" else "Add to favourites")
-        if (item.kind == "live") { actions.add(0, "Watch"); actions.add("Record"); if (profile?.type == "xtream") actions.add("Programme guide"); if (item.catchup && profile?.type == "xtream") actions.add("Catch-up / replay") }
-        else { actions.add(0, if (item.kind == "series") "Episodes" else "Play"); if (item.kind != "series") actions.add("Download") }
-        AlertDialog.Builder(this).setTitle(item.name).setItems(actions.toTypedArray()) { _, which ->
-            when (actions[which]) {
-                "Watch", "Play", "Episodes" -> openItem(item, siblings) { home() }
-                "Programme guide" -> withPin(item) { showEpg(item, siblings) }
-                "Catch-up / replay" -> withPin(item) { catchup(item) }
-                "Record" -> recordLive(item)
-                "Download" -> { RecordingService.start(this, item.url, item.name, 0); toast("Download started · see Recordings") }
-                else -> { toggleFavourite(item); refreshList?.invoke(); toast(if (isFavourite(item)) "Added to favourites" else "Removed from favourites") }
-            }
-        }.show()
+        val rows = mutableListOf<DrawerRow>()
+        val primaryLabel = when { item.kind == "live" -> "Watch now"; item.kind == "series" -> "Episodes"; else -> "Play" }
+        rows.add(DrawerRow(primaryLabel) { closeDrawer(false); openItem(item, siblings) { home() } })
+        val fav = isFavourite(item)
+        rows.add(DrawerRow(if (fav) "★  Remove from favourites" else "☆  Add to favourites") {
+            toggleFavourite(item); refreshList?.invoke()
+            toast(if (isFavourite(item)) "★ Added to favourites" else "Removed from favourites")
+            closeDrawer()
+        })
+        if (item.kind == "live") {
+            if (profile?.type == "xtream") rows.add(DrawerRow("Programme guide", "Schedule") { closeDrawer(false); withPin(item) { showEpg(item, siblings) } })
+            if (item.catchup && profile?.type == "xtream") rows.add(DrawerRow("Catch-up / replay", "Archive") { closeDrawer(false); withPin(item) { catchup(item) } })
+            rows.add(DrawerRow("Record channel", "30m – 3h") { closeDrawer(false); recordLive(item) })
+        } else if (item.kind != "series") {
+            rows.add(DrawerRow("Download to device") {
+                RecordingService.start(this, item.url, item.name, 0)
+                toast("Download started · see Recordings")
+                closeDrawer()
+            })
+        }
+        showDrawer(
+            titleText = if (item.kind == "live") displayName(item.name) else item.name,
+            subtitleText = item.category,
+            rows = rows
+        )
+    }
+
+    private fun ensureLiveGroups(siblings: List<MediaItem>) {
+        if (LiveSession.groups.isNotEmpty()) return
+        val allLive = cache["live"] ?: siblings.filter { it.kind == "live" }
+        if (allLive.isEmpty()) return
+        val hidden = hiddenGroups("live")
+        val base = allLive.filter { it.category !in hidden }
+        val cats = base.groupBy { it.category }
+        val built = mutableListOf<ChannelGroup>()
+        built.add(ChannelGroup("All channels", base))
+        built.add(ChannelGroup("Favourites", favourites().filter { it.kind == "live" }))
+        built.add(ChannelGroup("Recently watched", recent().filter { it.kind == "live" }))
+        orderedGroups("live", cats.keys).forEach { name -> built.add(ChannelGroup(name, cats[name] ?: emptyList())) }
+        LiveSession.groups = built
     }
 
     private fun playLive(item: MediaItem, siblings: List<MediaItem>) {
-        stopPreview() // free the provider connection before full-screen playback
+        // Zero-rebuffer hand-off: keep the running ExoPlayer alive if it is already playing this channel.
+        detachPreview?.invoke()
+        if (LiveSession.isSameStream(item.url)) {
+            LiveSession.prepareHandoff()
+        } else {
+            LiveSession.releaseNow()
+        }
         addRecent(item)
+        ensureLiveGroups(siblings)
         val channels = siblings.filter { it.kind == "live" }.ifEmpty { listOf(item) }
+        val grp = liveGroupName ?: LiveSession.activeGroupName.ifBlank { "All channels" }
+        LiveSession.activeGroupName = grp
         val idx = channels.indexOfFirst { sameItem(it, item) }.coerceAtLeast(0)
-        val list = if (channels.size > 2000) { val from = (idx - 1000).coerceAtLeast(0); channels.subList(from, (from + 2000).coerceAtMost(channels.size)) } else channels
+        val list = if (channels.size > 1200) { val from = (idx - 600).coerceAtLeast(0); channels.subList(from, (from + 1200).coerceAtMost(channels.size)) } else channels
         val i = list.indexOfFirst { sameItem(it, item) }.coerceAtLeast(0)
         startActivity(Intent(this, PlayerActivity::class.java)
             .putExtra("url", item.url).putExtra("name", item.name).putExtra("live", true)
             .putExtra("urls", list.map { it.url }.toTypedArray())
             .putExtra("names", list.map { it.name }.toTypedArray())
             .putExtra("ids", list.map { it.id }.toTypedArray())
+            .putExtra("logos", list.map { it.logoUrl }.toTypedArray())
             .putExtra("nums", list.mapIndexed { n, c -> if (c.num > 0) c.num else n + 1 }.toIntArray())
             .putExtra("index", i)
-            .putExtra("group", liveGroupName ?: "All channels"))
+            .putExtra("group", grp))
     }
 
     private fun epgDetails(item: MediaItem, e: EpgEntry, siblings: List<MediaItem>?) {
@@ -2148,30 +2987,100 @@ class MainActivity : Activity() {
         b.show()
     }
 
-    private fun settings() {
-        val options = arrayOf("Playlists", "Account information", "Hide / show groups", "Arrange order", "Parental PIN", "Recently watched", "Refresh playlist data", "Network safety", "Colours", "Home screen style", "Live TV style", "About YepPlayer")
-        AlertDialog.Builder(this).setTitle("Settings").setItems(options) { _, which ->
-            when (which) {
-                0 -> configure()
-                1 -> showAccount()
-                2 -> chooseGroupsToManage()
-                3 -> chooseArrange()
-                4 -> changePin()
-                5 -> browse("recent", recent(), "Recently watched")
-                7 -> networkSafety()
-                8 -> colours()
-                9 -> AlertDialog.Builder(this).setTitle("Home screen style").setSingleChoiceItems(arrayOf("Full-screen suggestions", "Classic tiles"), if (prefs.getBoolean("start_page", true)) 0 else 1) { d, w ->
-                    prefs.edit().putBoolean("start_page", w == 0).apply(); d.dismiss(); home()
-                }.setNegativeButton("Cancel", null).show()
-                10 -> AlertDialog.Builder(this).setTitle("Live TV style").setSingleChoiceItems(arrayOf("See-through over the live channel", "Classic with small TV"), if (prefs.getBoolean("live_overlay", true)) 0 else 1) { d, w ->
-                    prefs.edit().putBoolean("live_overlay", w == 0).apply(); d.dismiss(); toast("Saved")
-                }.setNegativeButton("Cancel", null).show()
-                6 -> { cache.clear(); nowCache.clear(); detailsCache.clear(); logoCache.evictAll(); synchronized(failedLogos) { failedLogos.clear() }; prefs.edit().remove("acct_time|${profile?.base}").apply(); toast("Playlist data will reload") }
-                else -> AlertDialog.Builder(this).setTitle("YepPlayer ${packageManager.getPackageInfo(packageName, 0).versionName}")
-                    .setMessage("A personal IPTV player for authorised playlists.\n\nTips: long-press an item for more options. In the player, use the channel buttons (or the remote's up/down keys) to zap between channels.")
+    private fun settings(focusIndex: Int = 0) {
+        val ver = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (_: Exception) { "" }
+        val previewVal = when (previewMode) { "click" -> "On 1st OK"; "off" -> "Off"; else -> "Auto" }
+        val upDownVal = if (prefs.getString("tv_updown_mode", "zap") == "list") "Channel list" else "Zap straight"
+        val startLastVal = if (prefs.getBoolean("start_on_last_live", false)) "On" else "Off"
+        val doubleBackVal = if (prefs.getBoolean("double_back_exit", true)) "On" else "Off"
+        val liveStyleVal = if (prefs.getBoolean("live_overlay", true)) "See-through" else "Small TV"
+        val homeStyleVal = if (prefs.getBoolean("start_page", true)) "Suggestions" else "Classic"
+        val pinVal = if (prefs.getString("pin", null) != null) "On" else "Off"
+        val themeVal = C.presets.getOrNull(C.themeIndex)?.name ?: ""
+
+        fun subChoice(title: String, choices: List<Pair<String, Boolean>>, parentIndex: Int, onPick: (Int) -> Unit) {
+            showDrawer(
+                titleText = title,
+                subtitleText = "▲▼ Choose · OK Save · ◀ Back",
+                rows = choices.mapIndexed { i, (label, isCur) ->
+                    DrawerRow(label, "", isCur) { onPick(i); settings(parentIndex) }
+                },
+                focusIndex = choices.indexOfFirst { it.second }.coerceAtLeast(0),
+                onBackInDrawer = { settings(parentIndex) }
+            )
+        }
+
+        val rows = listOf(
+            DrawerRow("Channel preview", previewVal) {
+                subChoice("Channel preview", listOf(
+                    "Auto-preview on highlight" to (previewMode == "auto"),
+                    "Preview on 1st OK, watch on 2nd OK" to (previewMode == "click"),
+                    "Off (watch full screen straight away)" to (previewMode == "off")
+                ), 0) { w ->
+                    prefs.edit().putString("preview_mode", when (w) { 1 -> "click"; 2 -> "off"; else -> "auto" }).apply()
+                }
+            },
+            DrawerRow("Remote ▲ / ▼ in Live TV", upDownVal) {
+                subChoice("Remote ▲ / ▼ in Live TV", listOf(
+                    "Zap straight to next / previous channel" to (prefs.getString("tv_updown_mode", "zap") != "list"),
+                    "Open channel list" to (prefs.getString("tv_updown_mode", "zap") == "list")
+                ), 1) { w ->
+                    prefs.edit().putString("tv_updown_mode", if (w == 1) "list" else "zap").apply()
+                }
+            },
+            DrawerRow("Start on last live channel", startLastVal) {
+                val next = !prefs.getBoolean("start_on_last_live", false)
+                prefs.edit().putBoolean("start_on_last_live", next).apply()
+                toast(if (next) "App will open straight to your last live channel" else "App will open on Home")
+                settings(2)
+            },
+            DrawerRow("Double-press Back to exit", doubleBackVal) {
+                val next = !prefs.getBoolean("double_back_exit", true)
+                prefs.edit().putBoolean("double_back_exit", next).apply()
+                settings(3)
+            },
+            DrawerRow("Live TV style", liveStyleVal) {
+                subChoice("Live TV style", listOf(
+                    "See-through over the live channel" to prefs.getBoolean("live_overlay", true),
+                    "Classic with small TV" to !prefs.getBoolean("live_overlay", true)
+                ), 4) { w ->
+                    prefs.edit().putBoolean("live_overlay", w == 0).apply()
+                }
+            },
+            DrawerRow("Home screen style", homeStyleVal) {
+                subChoice("Home screen style", listOf(
+                    "Full-screen suggestions" to prefs.getBoolean("start_page", true),
+                    "Classic tiles" to !prefs.getBoolean("start_page", true)
+                ), 5) { w ->
+                    prefs.edit().putBoolean("start_page", w == 0).apply(); closeDrawer(false); home()
+                }
+            },
+            DrawerRow("Hide / show groups") { closeDrawer(false); chooseGroupsToManage() },
+            DrawerRow("Arrange order") { closeDrawer(false); chooseArrange() },
+            DrawerRow("Colours", themeVal) { closeDrawer(false); colours() },
+            DrawerRow("Playlists") { closeDrawer(false); configure() },
+            DrawerRow("Account information") { closeDrawer(false); showAccount() },
+            DrawerRow("Parental PIN", pinVal) { closeDrawer(false); changePin() },
+            DrawerRow("Recently watched") { closeDrawer(false); browse("recent", recent(), "Recently watched") },
+            DrawerRow("Refresh playlist data") {
+                cache.clear(); detailsCache.clear(); LiveSession.clearCaches()
+                prefs.edit().remove("acct_time|${profile?.base}").apply()
+                toast("Playlist data will reload"); closeDrawer()
+            },
+            DrawerRow("Network safety") { closeDrawer(false); networkSafety() },
+            DrawerRow("About YepPlayer", "v$ver") {
+                closeDrawer(false)
+                AlertDialog.Builder(this).setTitle("YepPlayer $ver")
+                    .setMessage("A personal IPTV player for authorised playlists.\n\nTV Remote tips:\n• ▲ / ▼ or CH±: zap channels instantly\n• OK: open channel list (◀ inside list switches groups)\n• Hold OK: add/remove ★ Favourite\n• ◀: flip to previous channel (A ↔ B)\n• ▶ / Menu: Audio, Subtitles, Aspect, Guide & Record\n• 0–9: direct channel number")
                     .setPositiveButton("OK", null).show()
             }
-        }.show()
+        )
+        showDrawer(
+            titleText = "Settings",
+            badgeText = if (ver.isNotBlank()) "v$ver" else "",
+            rows = rows,
+            focusIndex = focusIndex
+        )
     }
 
     private fun recordLive(item: MediaItem) {
@@ -2214,7 +3123,10 @@ class MainActivity : Activity() {
                 return row
             }
         }
-        val list = ListView(this).apply { divider = null; dividerHeight = dp(8); this.adapter = adapter; selector = shape(C.accentTint, 14) }
+        val list = ListView(this).apply {
+            divider = null; dividerHeight = dp(8); this.adapter = adapter
+            selector = tvSelector(14); setDrawSelectorOnTop(true)
+        }
         val empty = text("No recordings yet", 15f, C.muted).apply { gravity = Gravity.CENTER; setPadding(0, dp(40), 0, 0) }
         page.addView(empty, lp(-1, -2))
         page.addView(list, lp(-1, 0, 1f))
@@ -2224,6 +3136,7 @@ class MainActivity : Activity() {
             adapter.notifyDataSetChanged()
         }
         reload()
+        list.post { if (files.isNotEmpty()) { list.requestFocus(); list.setSelection(0) } }
         val ticker = object : Runnable { override fun run() { if (list.isAttachedToWindow) { reload(); main.postDelayed(this, 3000) } } }
         main.postDelayed(ticker, 3000)
         list.setOnItemClickListener { _, _, position, _ ->
@@ -2467,13 +3380,16 @@ class MainActivity : Activity() {
         if (all.isEmpty()) liveCol.addView(text("No sport found. Your provider's TV guide may not list these channels.", 13f, C.muted, 400, 3))
         if (medium) {
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            row.addView(ScrollView(this).apply { addView(liveCol) }, lp(0, -1, 1.15f, r = 12))
-            row.addView(ScrollView(this).apply { addView(nextCol) }, lp(0, -1, 1f, l = 12))
+            row.addView(ScrollView(this).apply { isFocusable = false; addView(liveCol) }, lp(0, -1, 1.15f, r = 12))
+            row.addView(ScrollView(this).apply { isFocusable = false; addView(nextCol) }, lp(0, -1, 1f, l = 12))
             body.addView(row, lp(-1, -1))
         } else {
             val one = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(liveCol); addView(nextCol, lp(-1, -2, t = 16)) }
-            body.addView(ScrollView(this).apply { addView(one) }, lp(-1, -1))
+            body.addView(ScrollView(this).apply { isFocusable = false; addView(one) }, lp(-1, -1))
         }
+        val firstCard = (1 until liveCol.childCount).map { liveCol.getChildAt(it) }.firstOrNull { it.isFocusable }
+            ?: (1 until nextCol.childCount).map { nextCol.getChildAt(it) }.firstOrNull { it.isFocusable }
+        firstCard?.post { firstCard.requestFocus() }
     }
 
     private fun networkSafety() {
@@ -2491,10 +3407,11 @@ class MainActivity : Activity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_MENU) { settings(); return true }
+        if (keyCode == KeyEvent.KEYCODE_MENU) { if (drawerOverlay != null) closeDrawer() else settings(); return true }
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_MUTE && onMuteKey != null) { onMuteKey?.invoke(); return true }
         return super.onKeyDown(keyCode, event)
     }
 
     private fun toast(value: String) = Toast.makeText(this, value, Toast.LENGTH_LONG).show()
-    override fun onDestroy() { stopPreview(); clockTick?.let { main.removeCallbacks(it) }; pool.shutdownNow(); logoPool.shutdownNow(); epgPool.shutdownNow(); super.onDestroy() }
+    override fun onDestroy() { stopPreview(); clockTick?.let { main.removeCallbacks(it) }; heroTick?.let { main.removeCallbacks(it) }; pool.shutdownNow(); epgPool.shutdownNow(); super.onDestroy() }
 }
